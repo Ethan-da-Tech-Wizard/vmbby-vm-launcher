@@ -22,7 +22,7 @@ Security fixes are applied to the latest release on the `main` branch.
 
 If you discover a security vulnerability in `vmbby`, please report it privately using GitHub Private Vulnerability Reporting:
 
-- **Report privately:** https://github.com/Ethan-da-Tech-Wizard/vmbby/security/advisories/new
+- **Report privately:** https://github.com/Ethan-da-Tech-Wizard/vmbby-vm-launcher/security/advisories/new
 
 Please include:
 1. A clear description of the issue and potential impact.
