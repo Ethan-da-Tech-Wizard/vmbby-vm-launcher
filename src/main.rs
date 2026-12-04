@@ -37,8 +37,8 @@
 //   6. small utilities                   (found, cpu_has_vmx_or_svm, read_trimmed, read_some, shell_join/quote)
 //
 // Security notes: the only user-controlled strings that reach a shell are shown (shell_quote) and never
-// executed through one; `found()` interpolates hard-coded binary names only. QEMU is started directly with
-// an argument vector, so a hostile ISO path or config value cannot inject extra shell commands.
+// executed through one; `found()` searches `$PATH` directly in pure Rust without invoking a shell. QEMU is
+// started directly with an argument vector, so a hostile ISO path or config value cannot inject extra shell commands.
 //
 // Testing: this binary is exercised by hand (`vmbby doctor`, `vmbby command`). `command` and `explain` are
 // the safest checks because they print the argument list without starting QEMU.
@@ -56,13 +56,16 @@ use std::fs;
 // Read/Write traits are needed for `read` and `write_all` on the QMP socket (traits must be in scope).
 use std::io::{Read, Write};
 
+// PermissionsExt: Unix executable mode-bit inspection for pure-Rust $PATH lookups.
+use std::os::unix::fs::PermissionsExt;
+
 // UnixStream: QMP is a UNIX-domain socket, which is also why this program is Linux/Unix only.
 use std::os::unix::net::UnixStream;
 
 // Path (borrowed) for parameters, PathBuf (owned) for the config struct fields.
 use std::path::{Path, PathBuf};
 
-// Command/Stdio: spawning qemu-system-x86_64, qemu-img, python3 and `sh -c` probes.
+// Command/Stdio: spawning qemu-system-x86_64, qemu-img, and python3.
 use std::process::{Command, Stdio};
 
 // Duration: the QMP read timeout only.
@@ -311,7 +314,7 @@ fn doctor() -> Result<(), String> {
     // python3 runs the optional GTK panel behind `vmbby gui`.
     println!("qemu-system-x86_64: {}", found("qemu-system-x86_64"));
 
-    // found() runs `sh -c` once per binary; three quick spawns cost milliseconds, so no caching is needed.
+    // found() scans $PATH directly in pure Rust with no subprocess spawns, so no caching is needed.
     println!("qemu-img: {}", found("qemu-img"));
     println!("python3: {}", found("python3"));
 
@@ -563,19 +566,19 @@ fn gui_helper_path() -> Result<PathBuf, String> {
 
     // 2) Installed or built layout: look next to the binary and one directory up (target/debug -> target).
     // current_exe() can fail on exotic platforms, so a failure just skips this step instead of erroring.
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let beside_exe = dir.join(&name);
-            if beside_exe.exists() {
-                // An asset right next to the binary wins over the parent directory: it is the more specific match.
-                return Ok(beside_exe);
-            }
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let beside_exe = dir.join(&name);
+        if beside_exe.exists() {
+            // An asset right next to the binary wins over the parent directory: it is the more specific match.
+            return Ok(beside_exe);
+        }
 
-            // `target/release/../assets` works for `cargo build` trees where assets sit beside the target folder.
-            let one_up = dir.join("..").join(&name);
-            if one_up.exists() {
-                return Ok(one_up);
-            }
+        // `target/release/../assets` works for `cargo build` trees where assets sit beside the target folder.
+        let one_up = dir.join("..").join(&name);
+        if one_up.exists() {
+            return Ok(one_up);
         }
     }
 
@@ -917,27 +920,34 @@ fn expand_home(value: &str) -> PathBuf {
     // Shells expand `~` but a config file is not read by a shell, so it is done here. Only the
     // leading `~/` form is supported (not `~user`).
     // If HOME is unavailable the `~/` is left as typed and the path is then treated as relative; that is a visible, debuggable result.
-    if let Some(rest) = value.strip_prefix("~/") {
-        if let Ok(home) = home_dir() {
-            return home.join(rest);
-        }
+    if let Some(rest) = value.strip_prefix("~/")
+        && let Ok(home) = home_dir()
+    {
+        return home.join(rest);
     }
     PathBuf::from(value)
 }
 
-/// Tests for the existence of an executable binary on system `$PATH` via POSIX shell `command -v`.
+/// Checks whether a bare executable name exists on `$PATH` as a regular file with any Unix execute bit set.
+fn is_executable_in_path(bin: &str) -> bool {
+    if bin.is_empty() || bin.contains('/') {
+        return false;
+    }
+    let Some(paths) = env::var_os("PATH") else {
+        return false;
+    };
+    env::split_paths(&paths).any(|dir| {
+        let candidate = dir.join(bin);
+        fs::metadata(&candidate)
+            .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+            .unwrap_or(false)
+    })
+}
+
+/// Tests for the existence of an executable binary on system `$PATH` in pure Rust (no shell invocation).
 // Returns a &'static str so doctor() can print it directly without allocating.
 fn found(bin: &str) -> &'static str {
-    // `command -v` is a shell builtin (there is no portable `which` binary), so go through `sh -c`.
-    // `bin` is always a hard-coded name from doctor(), never user input, so interpolating it is safe.
-    if Command::new("sh")
-        .arg("-c")
-        .arg(format!("command -v {bin} >/dev/null 2>&1"))
-        // Exit status only: stdout/stderr of the probe are redirected to /dev/null inside the shell command.
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-    {
+    if is_executable_in_path(bin) {
         "found"
     } else {
         "missing"
@@ -998,5 +1008,23 @@ fn shell_quote(s: &str) -> String {
         // POSIX single-quote escaping: end the quote, add an escaped quote, reopen the quote (' -> '\'').
         // Example: it's -> 'it'\''s'. The result is correct for sh/bash/zsh and safe to paste into a terminal.
         format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_lookup_finds_sh_and_rejects_nonexistent_or_injection() {
+        assert!(is_executable_in_path("sh"));
+        assert_eq!(found("sh"), "found");
+
+        assert!(!is_executable_in_path("sh; echo pwned"));
+        assert_eq!(found("sh; echo pwned"), "missing");
+
+        assert!(!is_executable_in_path(""));
+        assert!(!is_executable_in_path("/bin/sh"));
+        assert!(!is_executable_in_path("vmbby_nonexistent_binary_42"));
     }
 }
