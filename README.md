@@ -1,6 +1,10 @@
 # VMBby
 
+[![CI](https://github.com/Ethan-da-Tech-Wizard/vmbby-vm-launcher/actions/workflows/ci.yml/badge.svg)](https://github.com/Ethan-da-Tech-Wizard/vmbby-vm-launcher/actions/workflows/ci.yml)
+
 A Rust desktop and command-line launcher for Ubuntu virtual machines on an Arch Linux Wayland host.
+
+![VMBby Rust CLI Verification](assets/real-cli-proof.png)
 
 **Status:** VM management prototype  
 **Built with:** Rust, QEMU/KVM, GTK host tools
